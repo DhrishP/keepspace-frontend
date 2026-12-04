@@ -5,6 +5,7 @@ import { Login } from './components/Login';
 import { Breadcrumbs } from './components/Breadcrumbs';
 import { FolderView } from './components/FolderView';
 import { FilePreview } from './components/FilePreview';
+import type { DocumentEdits, FlushDocumentEdits } from './hooks/useDocumentAutosave';
 import { UploadModal } from './components/UploadModal';
 import { ShareModal } from './components/ShareModal';
 import { Toast, ToastMessage } from './components/Toast';
@@ -184,6 +185,7 @@ export default function App() {
 
   // Refs for tracking in syncFromUrl without stale closures
   const previewDocRef = useRef<any | null>(null);
+  const saveBeforeLeaving = useRef<FlushDocumentEdits | null>(null);
   useEffect(() => {
     previewDocRef.current = previewDoc;
   }, [previewDoc]);
@@ -210,7 +212,9 @@ export default function App() {
   }, []);
 
   // Close preview & remove ?file=UUID from URL
-  const handleClosePreview = useCallback(() => {
+  const handleClosePreview = useCallback(async () => {
+    const id = previewDocRef.current?.id;
+    if (!id || await saveBeforeLeaving.current?.() === false || previewDocRef.current?.id !== id) return;
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
@@ -218,13 +222,19 @@ export default function App() {
     previewDocRef.current = null;
 
     const currentUrl = new URL(window.location.href);
-    if (currentUrl.searchParams.has('file') || window.location.hash.includes('preview')) {
+    const hashParams = new URLSearchParams(currentUrl.hash.slice(1));
+    if (currentUrl.searchParams.has('file') || hashParams.has('file') || currentUrl.hash.includes('preview')) {
       currentUrl.searchParams.delete('file');
       if (window.history.state?.modal === 'preview') {
         window.history.back();
       } else {
-        const cleanHash = window.location.hash.replace(/#?preview(&|\?)?/, '');
-        window.history.replaceState({}, '', currentUrl.pathname + (currentUrl.search ? currentUrl.search : '') + (cleanHash ? '#' + cleanHash : ''));
+        if (hashParams.has('file')) {
+          hashParams.delete('file');
+          currentUrl.hash = hashParams.toString();
+        } else if (currentUrl.hash === '#preview') {
+          currentUrl.hash = '';
+        }
+        window.history.replaceState({}, '', currentUrl);
       }
     }
   }, []);
@@ -338,6 +348,8 @@ export default function App() {
       }
     }
 
+    if (fetchId !== activeFetchIdRef.current) return;
+
     // If rendered from cache, quietly revalidate in background (SWR)
     if (hasRenderedFromCache) {
       isSilent = true;
@@ -423,11 +435,8 @@ export default function App() {
       }
     } finally {
       if (fetchId === activeFetchIdRef.current) {
-        if (isSilent) {
-          setIsRefreshing(false);
-        } else {
-          setIsLoading(false);
-        }
+        setIsRefreshing(false);
+        setIsLoading(false);
       }
     }
   }, [addToast]);
@@ -485,8 +494,12 @@ export default function App() {
     const currentUrl = new URL(window.location.href);
     currentUrl.searchParams.delete('file');
     currentUrl.hash = targetHash;
-    if (window.location.hash !== targetHash) {
-      window.history.pushState({ folderId, tab: 'all' }, '', currentUrl.pathname + (currentUrl.search ? currentUrl.search : '') + (targetHash || ''));
+    if (previewDocRef.current) {
+      previewDocRef.current = null;
+      setPreviewDoc(null);
+      window.history.replaceState({ folderId, tab: 'all' }, '', currentUrl);
+    } else if (window.location.hash !== currentUrl.hash) {
+      window.history.pushState({ folderId, tab: 'all' }, '', currentUrl);
     }
     setCurrentFolderId(folderId);
     setCurrentTab('all');
@@ -553,26 +566,35 @@ export default function App() {
     }
   }, [addToast]);
 
-  // Handle note / text file content saved without page reload
-  const handleContentSaved = useCallback((id: string, newContent: string) => {
-    const newSize = new Blob([newContent]).size;
-    const nowIso = new Date().toISOString();
-    setDocuments((prev) =>
-      prev.map((d) => (d.id === id ? { ...d, size: newSize, updated_at: nowIso, extracted_text: newContent } : d))
-    );
-    setPreviewDoc((prev: any) => {
-      if (prev && prev.id === id) {
-        return { ...prev, size: newSize, updated_at: nowIso, extracted_text: newContent };
-      }
-      return prev;
-    });
+  const handlePreviewFolder = useCallback(async (folderId: string | null) => {
+    const id = previewDocRef.current?.id;
+    if (!id || await saveBeforeLeaving.current?.() === false || previewDocRef.current?.id !== id) return;
+    handleNavigateFolder(folderId);
+  }, [handleNavigateFolder]);
+
+  const handleEditsSaved = useCallback((id: string, { content, description }: DocumentEdits) => {
+    const updates = {
+      updated_at: new Date().toISOString(),
+      ...(description !== undefined && { description }),
+      ...(content !== undefined && { size: new Blob([content]).size, extracted_text: content }),
+    };
+    const updateDocument = (doc: any) => doc?.id === id ? { ...doc, ...updates } : doc;
+    setDocuments(prev => prev.map(updateDocument));
+    setPreviewDoc(updateDocument);
+    for (const entry of inMemoryVaultCache.values()) {
+      entry.documents = entry.documents.map(updateDocument);
+    }
   }, []);
 
   // Sync state from URL (search params + hash) & handle browser Back/Forward / PWA Swipe Back
   useEffect(() => {
     if (!isAuthenticated) return;
 
+    let syncId = 0;
     const syncFromUrl = async () => {
+      const requestId = ++syncId;
+      const href = window.location.href;
+      const isCurrent = () => syncId === requestId && window.location.href === href;
       const searchParams = new URLSearchParams(window.location.search);
       const hash = window.location.hash.replace(/^#/, '');
       const hashParams = new URLSearchParams(hash);
@@ -583,36 +605,44 @@ export default function App() {
       const isSearch = hash === 'search';
       const isShare = hash === 'share';
 
-      // Deep linking / URL sync for file preview with slug and UUID extraction
-      if (fileParam) {
-        const docId = extractDocIdFromParam(fileParam);
-        if (previewDocRef.current?.id !== docId && previewDocRef.current?.id !== fileParam) {
-          const cachedDoc = documentsRef.current.find((d: any) => d.id === docId || d.id === fileParam || d.name?.toLowerCase().startsWith(fileParam.toLowerCase()));
-          if (cachedDoc) {
-            setPreviewDoc(cachedDoc);
-            previewDocRef.current = cachedDoc;
-          } else {
-            try {
-              const res = await fetch(`${API_BASE_URL}/api/documents/${fileParam}`);
-              if (res.ok) {
-                const doc = await res.json();
-                setPreviewDoc(doc);
-                previewDocRef.current = doc;
-              } else {
-                addToast("Document not found", "error");
-                const cleanUrl = new URL(window.location.href);
-                cleanUrl.searchParams.delete('file');
-                window.history.replaceState({}, '', cleanUrl.pathname + (cleanUrl.search ? cleanUrl.search : '') + window.location.hash);
-              }
-            } catch (e) {
-              console.error("Failed to deep-link document:", e);
-            }
-          }
+      const docId = fileParam ? extractDocIdFromParam(fileParam) : null;
+      const previousDoc = previewDocRef.current;
+      if (previousDoc && previousDoc.id !== docId) {
+        const saved = await saveBeforeLeaving.current?.();
+        if (!isCurrent()) return;
+        if (saved === false) {
+          const previewUrl = new URL(href);
+          const previousFileParam = `${createFileSlug(previousDoc.name)}-${previousDoc.id}`;
+          previewUrl.searchParams.set('file', previousFileParam);
+          window.history.pushState({ modal: 'preview', fileId: previousDoc.id }, '', previewUrl);
+          return;
         }
-      } else {
-        if (previewDocRef.current) {
-          setPreviewDoc(null);
-          previewDocRef.current = null;
+        setPreviewDoc(null);
+        previewDocRef.current = null;
+      }
+
+      if (fileParam && previewDocRef.current?.id !== docId) {
+        const cachedDoc = documentsRef.current.find((doc: any) => doc.id === docId);
+        if (cachedDoc) {
+          setPreviewDoc(cachedDoc);
+          previewDocRef.current = cachedDoc;
+        } else {
+          try {
+            const res = await fetch(`${API_BASE_URL}/api/documents/${encodeURIComponent(fileParam)}`);
+            if (!isCurrent()) return;
+            if (res.ok) {
+              const doc = await res.json();
+              if (!isCurrent()) return;
+              setPreviewDoc(doc);
+              previewDocRef.current = doc;
+            } else if (res.status === 404) {
+              addToast("Document not found", "error");
+            } else {
+              addToast("Could not open document", "error");
+            }
+          } catch (e) {
+            if (isCurrent()) addToast("Could not open document", "error");
+          }
         }
       }
 
@@ -664,7 +694,7 @@ export default function App() {
         } else {
           fetchData(null, tabParam);
         }
-      } else if (!isSearch && !fileParam && !isShare) {
+      } else if (!isSearch && !isShare) {
         setCurrentFolderId(null);
         setCurrentTab('all');
         const memCache = inMemoryVaultCache.get(`tab_all`);
@@ -685,7 +715,10 @@ export default function App() {
     syncFromUrl();
 
     window.addEventListener('popstate', syncFromUrl);
-    return () => window.removeEventListener('popstate', syncFromUrl);
+    return () => {
+      syncId++;
+      window.removeEventListener('popstate', syncFromUrl);
+    };
   }, [isAuthenticated, addToast, fetchData]);
 
   // Fetch Stats
@@ -1362,29 +1395,6 @@ export default function App() {
     throw new Error("Unable to sign sharing link");
   };
 
-  // Edit document description notes handler
-  const handleUpdateDescription = async (id: string, description: string) => {
-    try {
-      const res = await fetch(`${API_BASE_URL}/api/documents/${id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ description })
-      });
-      if (res.ok) {
-        addToast("Notes updated successfully");
-        fetchData();
-        
-        // Refresh local preview state
-        const updatedDoc = await res.json();
-        setPreviewDoc(updatedDoc);
-      } else {
-        addToast("Failed to update description", "error");
-      }
-    } catch (e) {
-      addToast("Network error updating description", "error");
-    }
-  };
-
   // Handler to open upload panel or prompt for folder creation fast
   const handleOpenUpload = (tab: 'file' | 'folder' | 'link' | 'note', targetParentId?: string | null) => {
     if (document.activeElement instanceof HTMLElement) {
@@ -1696,12 +1706,13 @@ export default function App() {
       {/* Document Detail Preview Overlay */}
       {previewDoc && (
         <FilePreview 
+          key={previewDoc.id}
           document={previewDoc}
           onClose={handleClosePreview}
-          onUpdateDescription={handleUpdateDescription}
-          onNavigateFolder={handleNavigateFolder}
+          saveBeforeLeaving={saveBeforeLeaving}
+          onNavigateFolder={handlePreviewFolder}
           onAddToast={addToast}
-          onContentSaved={handleContentSaved}
+          onEditsSaved={handleEditsSaved}
         />
       )}
 

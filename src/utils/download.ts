@@ -6,7 +6,7 @@
 export async function downloadDocument(url: string, filename: string): Promise<boolean> {
   try {
     const downloadUrl = url.includes('?') ? `${url}&download=true` : `${url}?download=true`;
-    const res = await fetch(downloadUrl);
+    const res = await fetch(downloadUrl, { cache: 'no-store' });
     if (!res.ok) {
       throw new Error(`Download failed with status: ${res.status}`);
     }

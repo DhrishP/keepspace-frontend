@@ -1,9 +1,8 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   X, 
   ExternalLink, 
   Download, 
-  Edit2, 
   Check, 
   Copy, 
   Loader2, 
@@ -30,9 +29,11 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { marked } from 'marked';
+import DOMPurify from 'dompurify';
 import { renderAsync } from 'docx-preview';
 import { read, utils } from 'xlsx';
 import { API_BASE_URL } from '../config';
+import { useDocumentAutosave, type DocumentEdits, type FlushDocumentEdits } from '../hooks/useDocumentAutosave';
 import { downloadDocument } from '../utils/download';
 import { hapticLight, hapticSuccess } from '../utils/haptics';
 import { getFileCategory } from '../utils/fileType';
@@ -41,10 +42,10 @@ import { copyImageToClipboard } from '../utils/clipboard';
 interface FilePreviewProps {
   document: any;
   onClose: () => void;
-  onUpdateDescription: (id: string, description: string) => Promise<void>;
+  saveBeforeLeaving: React.MutableRefObject<FlushDocumentEdits | null>;
   onNavigateFolder?: (folderId: string | null) => void;
   onAddToast?: (text: string, type?: 'success' | 'error') => void;
-  onContentSaved?: (id: string, newContent: string) => void;
+  onEditsSaved: (id: string, edits: DocumentEdits) => void;
 }
 
 const folderPathCache = new Map<string, { id: string; name: string }[]>();
@@ -52,14 +53,18 @@ const folderPathCache = new Map<string, { id: string; name: string }[]>();
 export const FilePreview: React.FC<FilePreviewProps> = ({
   document: doc,
   onClose,
-  onUpdateDescription,
+  saveBeforeLeaving,
   onNavigateFolder,
   onAddToast,
-  onContentSaved,
+  onEditsSaved,
 }) => {
   const [desc, setDesc] = useState(doc.description || '');
-  const [isEditing, setIsEditing] = useState(false);
-  const [isSaving, setIsSaving] = useState(false);
+  const { status: saveStatus, queue, flush } = useDocumentAutosave(doc.id, onEditsSaved);
+
+  useEffect(() => {
+    saveBeforeLeaving.current = flush;
+    return () => { saveBeforeLeaving.current = null; };
+  }, [flush, saveBeforeLeaving]);
   const [isCopied, setIsCopied] = useState(false);
   const [isDownloading, setIsDownloading] = useState(false);
 
@@ -71,15 +76,10 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
   });
 
   // Text & Markdown States
-  const [textContent, setTextContent] = useState<string | null>(null);
-  const [isLoadingText, setIsLoadingText] = useState(false);
+  const [textLoadStatus, setTextLoadStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [isTextCopied, setIsTextCopied] = useState(false);
   const [editedContent, setEditedContent] = useState('');
-  const [isSavingContent, setIsSavingContent] = useState(false);
-  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'unsaved' | 'error'>('saved');
-  const [lastSavedTime, setLastSavedTime] = useState<string>('');
   const [mdViewMode, setMdViewMode] = useState<'split' | 'rendered'>('split');
-  const autosaveTimerRef = useRef<NodeJS.Timeout | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   // Image Copy States
@@ -118,6 +118,10 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
   const isDocx = cat === 'word' && (/\.docx$/i.test(doc.name || '') || (doc.mime_type && doc.mime_type.includes('wordprocessingml')));
   const isSpreadsheet = cat === 'excel';
   const isMarkdown = cat === 'markdown';
+  const renderedMarkdown = useMemo(() => isMarkdown ? DOMPurify.sanitize(
+    marked.parse(editedContent, { gfm: true, breaks: true, async: false }),
+    { USE_PROFILES: { html: true }, FORBID_TAGS: ['style'], FORBID_ATTR: ['style'] }
+  ) : '', [isMarkdown, editedContent]);
   const isTextOrCode = (cat === 'code' || cat === 'markdown' || (
     !isSpreadsheet && (
       (doc.mime_type && doc.mime_type.startsWith('text/')) || 
@@ -177,82 +181,37 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
   const handleDownloadClick = async () => {
     if (isDownloading) return;
     setIsDownloading(true);
-    await downloadDocument(getMediaUrl(), doc.name);
+    if (await flush()) await downloadDocument(getMediaUrl(), doc.name);
     setIsDownloading(false);
   };
 
-  // Text/Markdown Fetch Effect
   useEffect(() => {
-    if (isTextOrCode) {
-      setIsLoadingText(true);
-      fetch(getMediaUrl())
-        .then(res => {
-          if (!res.ok) throw new Error("Failed to load file preview");
-          return res.text();
-        })
-        .then(text => {
-          setTextContent(text);
-          setEditedContent(text);
-          setIsLoadingText(false);
-        })
-        .catch(err => {
-          console.error(err);
-          setTextContent("Error loading preview content. Please download the file to view.");
-          setIsLoadingText(false);
-        });
-    }
+    if (!isTextOrCode) return;
+    const controller = new AbortController();
+    fetch(`${getMediaUrl()}?preview=editor`, { cache: 'no-store', signal: controller.signal })
+      .then(res => {
+        if (!res.ok) throw new Error('Failed to load file preview');
+        return res.text();
+      })
+      .then(text => {
+        if (controller.signal.aborted) return;
+        setEditedContent(text);
+        setTextLoadStatus('ready');
+      })
+      .catch(error => {
+        if (controller.signal.aborted) return;
+        console.error(error);
+        setTextLoadStatus('error');
+      });
+    return () => controller.abort();
   }, [doc.id, isTextOrCode]);
 
-  const saveContent = async (contentToSave: string, isSilent: boolean = false) => {
-    if (isSavingContent) return;
-    setIsSavingContent(true);
-    setSaveStatus('saving');
-    try {
-      const res = await fetch(`${API_BASE_URL}/api/documents/${doc.id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: contentToSave })
-      });
-      if (!res.ok) throw new Error("Failed to save changes to document");
-      setTextContent(contentToSave);
-      setSaveStatus('saved');
-      const now = new Date();
-      setLastSavedTime(now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-      hapticSuccess();
-      if (!isSilent && onAddToast) {
-        onAddToast("Note saved successfully!");
-      }
-      if (onContentSaved) {
-        onContentSaved(doc.id, contentToSave);
-      }
-    } catch (err: any) {
-      console.error("Save content error:", err);
-      setSaveStatus('error');
-      if (onAddToast) {
-        onAddToast("Failed to save changes: " + (err.message || 'Unknown error'), 'error');
-      }
-    } finally {
-      setIsSavingContent(false);
-    }
+  const handleContentChange = (content: string) => {
+    setEditedContent(content);
+    queue({ content });
   };
 
-  const handleContentChange = (newText: string) => {
-    setEditedContent(newText);
-    setSaveStatus('unsaved');
-    if (autosaveTimerRef.current) {
-      clearTimeout(autosaveTimerRef.current);
-    }
-    autosaveTimerRef.current = setTimeout(() => {
-      saveContent(newText, true);
-    }, 1000);
-  };
-
-  const handleTextareaBlur = () => {
-    if (saveStatus === 'unsaved' && editedContent !== textContent) {
-      if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
-      saveContent(editedContent, true);
-    }
-  };
+  const handleTextareaBlur = () => { void flush(); };
 
   const insertMarkdown = (prefix: string, suffix: string = '') => {
     const textarea = textareaRef.current;
@@ -269,21 +228,6 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
       textarea.setSelectionRange(start + prefix.length, end + prefix.length);
     }, 0);
   };
-
-  // Keyboard shortcut Cmd+S / Ctrl+S to save instantly
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        if (isTextOrCode && editedContent !== textContent) {
-          if (autosaveTimerRef.current) clearTimeout(autosaveTimerRef.current);
-          saveContent(editedContent, false);
-        }
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [editedContent, textContent, isTextOrCode]);
 
   // Copy Image to Clipboard
   const handleCopyImageClick = async () => {
@@ -309,14 +253,6 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
     } finally {
       setIsCopyingImage(false);
     }
-  };
-
-  // Safe Close handler that saves any unsaved note changes
-  const handleModalClose = () => {
-    if (saveStatus === 'unsaved' && editedContent !== textContent) {
-      saveContent(editedContent, true);
-    }
-    onClose();
   };
 
   // DOCX Rendering Effect
@@ -380,19 +316,10 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
     }
   }, [doc.id, isSpreadsheet]);
 
-  const handleSaveDescription = async () => {
-    setIsSaving(true);
-    await onUpdateDescription(doc.id, desc);
-    setIsSaving(false);
-    setIsEditing(false);
-  };
-
   const handleCopyNotes = () => {
-    if (doc.description) {
-      navigator.clipboard.writeText(doc.description);
-      setIsCopied(true);
-      setTimeout(() => setIsCopied(false), 2000);
-    }
+    navigator.clipboard.writeText(desc);
+    setIsCopied(true);
+    setTimeout(() => setIsCopied(false), 2000);
   };
 
   // Render media viewer depending on document type
@@ -655,7 +582,10 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
 
     // 4. Markdown & Plain Text / Code (Live Editable with Autosave)
     if (isTextOrCode) {
-      if (isLoadingText) {
+      if (textLoadStatus === 'error') {
+        return <p role="alert">Could not load the file preview. Reopen the preview to try again.</p>;
+      }
+      if (textLoadStatus === 'loading') {
         return (
           <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '260px', color: 'var(--text-muted)' }}>
             <Loader2 size={22} className="spin-icon" style={{ marginRight: '10px' }} />
@@ -701,31 +631,6 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
                   {doc.name.split('.').pop()?.toUpperCase() || 'TEXT'} (Editable)
                 </span>
               )}
-
-              {/* Autosave Status Pill */}
-              <div className={`autosave-status-pill status-${saveStatus}`} title={lastSavedTime ? `Last saved at ${lastSavedTime}` : undefined}>
-                {saveStatus === 'saving' ? (
-                  <>
-                    <Loader2 size={12} className="spin-icon" />
-                    <span>Saving...</span>
-                  </>
-                ) : saveStatus === 'unsaved' ? (
-                  <>
-                    <span className="unsaved-dot" />
-                    <span>Unsaved changes</span>
-                  </>
-                ) : saveStatus === 'error' ? (
-                  <>
-                    <AlertTriangle size={12} color="var(--danger)" />
-                    <span>Save error</span>
-                  </>
-                ) : (
-                  <>
-                    <CheckCircle2 size={12} color="var(--success)" />
-                    <span>{lastSavedTime ? `Saved ${lastSavedTime}` : 'All changes saved'}</span>
-                  </>
-                )}
-              </div>
             </div>
 
             <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
@@ -790,9 +695,7 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
             {isMarkdown && mdViewMode === 'rendered' ? (
               <div 
                 className="markdown-rendered-view"
-                dangerouslySetInnerHTML={{ 
-                  __html: marked.parse(editedContent || '', { gfm: true, breaks: true }) as string 
-                }}
+                dangerouslySetInnerHTML={{ __html: renderedMarkdown }}
               />
             ) : isMarkdown && mdViewMode === 'split' ? (
               <div className="markdown-split-container">
@@ -811,9 +714,7 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
                 <div className="markdown-split-pane pane-preview">
                   <div 
                     className="markdown-rendered-view"
-                    dangerouslySetInnerHTML={{ 
-                      __html: marked.parse(editedContent || '', { gfm: true, breaks: true }) as string 
-                    }}
+                    dangerouslySetInnerHTML={{ __html: renderedMarkdown }}
                   />
                 </div>
               </div>
@@ -1117,7 +1018,7 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
   };
 
   return (
-    <div className="modal-overlay" onClick={handleModalClose}>
+    <div className="modal-overlay" onClick={onClose}>
       <div 
         className={`modal-content preview-modal-content ${doc.type === 'link' ? 'preview-modal-link' : ''} ${isDocx || isSpreadsheet || isTextOrCode ? 'preview-modal-expanded' : ''}`} 
         onClick={(e) => e.stopPropagation()}
@@ -1138,8 +1039,8 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
                   className={`preview-crumb-btn ${folderPath.length === 0 ? 'current' : ''}`}
                   onClick={() => {
                     hapticLight();
-                    handleModalClose();
                     if (onNavigateFolder) onNavigateFolder(null);
+                    else onClose();
                   }}
                   title="Main Vault Root"
                 >
@@ -1155,8 +1056,8 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
                         className={`preview-crumb-btn ${isCurrent ? 'current' : ''}`}
                         onClick={() => {
                           hapticLight();
-                          handleModalClose();
                           if (onNavigateFolder) onNavigateFolder(crumb.id);
+                          else onClose();
                         }}
                         title={`Folder: ${crumb.name}`}
                       >
@@ -1172,7 +1073,15 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
               Type: {(cat || doc.type || 'FILE').toUpperCase()} • Created on {new Date(doc.created_at).toLocaleDateString()}
             </span>
           </div>
-          <div style={{ display: 'flex', gap: '8px' }}>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            {saveStatus !== 'idle' && (
+              <div className={`autosave-status-pill status-${saveStatus}`} role="status">
+                {saveStatus === 'saving' && <><Loader2 size={12} className="spin-icon" /> Saving…</>}
+                {saveStatus === 'unsaved' && <><span className="unsaved-dot" /> Unsaved changes</>}
+                {saveStatus === 'error' && <><AlertTriangle size={12} /> Autosave failed</>}
+                {saveStatus === 'saved' && <><CheckCircle2 size={12} /> Saved</>}
+              </div>
+            )}
             {doc.type !== 'link' && (
               <button 
                 type="button" 
@@ -1184,7 +1093,7 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
                 {isDownloading ? <Loader2 size={18} className="spin-icon" /> : <Download size={18} />}
               </button>
             )}
-            <button className="modal-close" onClick={handleModalClose} title="Close Preview">
+            <button className="modal-close" onClick={onClose} title="Close Preview">
               <X size={24} />
             </button>
           </div>
@@ -1195,56 +1104,34 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
         </div>
 
         <div style={{ marginTop: '20px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-secondary)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+            <label htmlFor="preview-description" style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-secondary)' }}>
               Notes & Description
-            </span>
-            <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-              {doc.description && !isEditing && (
-                <button 
-                  className="card-action-btn" 
-                  onClick={handleCopyNotes} 
-                  title={isCopied ? "Copied!" : "Copy Notes"}
-                  style={{ color: isCopied ? 'var(--success)' : undefined }}
-                >
-                  {isCopied ? <Check size={14} /> : <Copy size={14} />}
-                </button>
-              )}
-              {isEditing ? (
-                <button 
-                  className="btn btn-primary" 
-                  style={{ padding: '6px 12px', fontSize: '12px', gap: '4px' }}
-                  onClick={handleSaveDescription}
-                  disabled={isSaving}
-                >
-                  <Check size={14} />
-                  Save
-                </button>
-              ) : (
-                <button 
-                  className="card-action-btn" 
-                  onClick={() => setIsEditing(true)} 
-                  title="Edit Notes"
-                >
-                  <Edit2 size={14} />
-                </button>
-              )}
-            </div>
+            </label>
+            {desc && (
+              <button
+                type="button"
+                className="card-action-btn"
+                onClick={handleCopyNotes}
+                title={isCopied ? 'Copied!' : 'Copy Notes'}
+              >
+                {isCopied ? <Check size={14} style={{ color: 'var(--success)' }} /> : <Copy size={14} />}
+              </button>
+            )}
           </div>
-
-          {isEditing ? (
-            <textarea
-              className="form-textarea"
-              value={desc}
-              onChange={(e) => setDesc(e.target.value)}
-              placeholder="Add description, notes, or tags here..."
-              style={{ minHeight: '60px' }}
-            />
-          ) : (
-            <p style={{ fontSize: '14px', color: 'var(--text-secondary)', background: 'var(--bg-tertiary)', padding: '12px', borderRadius: 'var(--border-radius-md)', minHeight: '44px', fontStyle: doc.description ? 'normal' : 'italic' }}>
-              {doc.description || 'No description provided. Click the edit icon to add notes.'}
-            </p>
-          )}
+          <textarea
+            id="preview-description"
+            className="form-textarea"
+            value={desc}
+            onChange={(event) => {
+              const description = event.target.value;
+              setDesc(description);
+              queue({ description });
+            }}
+            onBlur={handleTextareaBlur}
+            placeholder="Add description, notes, or tags here..."
+            style={{ minHeight: '60px' }}
+          />
         </div>
       </div>
     </div>

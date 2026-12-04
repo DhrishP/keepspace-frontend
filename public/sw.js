@@ -1,4 +1,4 @@
-const CACHE_NAME = 'keepspace-v5';
+const CACHE_NAME = 'keepspace-v6';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -215,6 +215,17 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/api') || !url.origin.startsWith(self.location.origin)) {
     return;
   }
+
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      fetch(event.request, { cache: 'no-cache' }).catch(async () =>
+        (await caches.match('/index.html')) || Response.error()
+      )
+    );
+    return;
+  }
+
+  if (event.request.method !== 'GET') return;
 
   event.respondWith(
     caches.match(event.request).then((cachedResponse) => {

@@ -21,9 +21,9 @@ export function createFileSlug(fileName: string): string {
 export function extractDocIdFromParam(param: string): string {
   if (!param) return '';
   // Match standard 36-char UUID format (8-4-4-4-12 hex)
-  const match = param.match(/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/);
+  const match = param.match(/(?:^|-)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
   if (match) {
-    return match[0];
+    return match[1].toLowerCase();
   }
   return param;
 }
