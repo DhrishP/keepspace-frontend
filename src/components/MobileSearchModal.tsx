@@ -39,9 +39,11 @@ export const MobileSearchModal: React.FC<MobileSearchModalProps> = ({
   const [results, setResults] = useState<{ folders: any[]; documents: any[] }>({ folders: [], documents: [] });
   const [isLoadingVault, setIsLoadingVault] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
+  const [vaultError, setVaultError] = useState(false);
+  const [searchError, setSearchError] = useState(false);
+  const trimmedQuery = query.trim();
+  const visibleResults = trimmedQuery ? results : vaultItems;
   const inputRef = useRef<HTMLInputElement>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
   const prevOpenRef = useRef(false);
   const focusTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -80,29 +82,20 @@ export const MobileSearchModal: React.FC<MobileSearchModalProps> = ({
       }, 80);
     }
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCloseRef.current();
-    };
-    window.addEventListener('keydown', handleKeyDown);
-
-    // Fetch all vault items to make pills/badges work instantly
+    const controller = new AbortController();
     const loadVaultData = async () => {
       setIsLoadingVault(true);
+      setVaultError(false);
       try {
-        const res = await fetch(`${API_BASE_URL}/api/search`);
-        if (res.ok) {
-          const data = await res.json();
-          const items = {
-            folders: data.folders || [],
-            documents: data.documents || []
-          };
-          setVaultItems(items);
-          setResults(items);
-        }
-      } catch (e) {
-        console.error("Failed to load initial vault items for search:", e);
+        const res = await fetch(`${API_BASE_URL}/api/search`, { signal: controller.signal });
+        if (!res.ok) throw new Error(`Vault load failed (${res.status})`);
+        const data = await res.json();
+        if (controller.signal.aborted) return;
+        setVaultItems({ folders: data.folders || [], documents: data.documents || [] });
+      } catch {
+        if (!controller.signal.aborted) setVaultError(true);
       } finally {
-        setIsLoadingVault(false);
+        if (!controller.signal.aborted) setIsLoadingVault(false);
       }
     };
 
@@ -113,7 +106,7 @@ export const MobileSearchModal: React.FC<MobileSearchModalProps> = ({
         clearTimeout(focusTimeoutRef.current);
         focusTimeoutRef.current = null;
       }
-      window.removeEventListener('keydown', handleKeyDown);
+      controller.abort();
     };
   }, [isOpen]);
 
@@ -126,44 +119,43 @@ export const MobileSearchModal: React.FC<MobileSearchModalProps> = ({
 
   // Handle debounced search query
   useEffect(() => {
-    if (!query.trim()) {
-      // If query is empty, instantly restore full vault items
-      setResults(vaultItems);
-      setIsSearching(false);
-      return;
-    }
+    if (!isOpen || !trimmedQuery) return;
 
     setIsSearching(true);
+    setSearchError(false);
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
-        const res = await fetch(`${API_BASE_URL}/api/search?q=${encodeURIComponent(query.trim())}`);
-        if (res.ok) {
-          const data = await res.json();
-          setResults({
-            folders: data.folders || [],
-            documents: data.documents || []
-          });
-        }
-      } catch (e) {
-        console.error("Search fetch failed:", e);
+        const res = await fetch(`${API_BASE_URL}/api/search?q=${encodeURIComponent(trimmedQuery)}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) throw new Error(`Search failed (${res.status})`);
+        const data = await res.json();
+        if (controller.signal.aborted) return;
+        setResults({ folders: data.folders || [], documents: data.documents || [] });
+      } catch {
+        if (!controller.signal.aborted) setSearchError(true);
       } finally {
-        setIsSearching(false);
+        if (!controller.signal.aborted) setIsSearching(false);
       }
     }, 200);
 
-    return () => clearTimeout(timer);
-  }, [query, vaultItems]);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isOpen, trimmedQuery]);
 
   if (!isOpen) return null;
 
   // Dynamic counts based on current active results
   const counts = {
-    all: (results.folders || []).length + (results.documents || []).length,
-    pdf: (results.documents || []).filter(d => d.type === 'pdf').length,
-    image: (results.documents || []).filter(d => d.type === 'image').length,
-    video: (results.documents || []).filter(d => d.type === 'video').length,
-    link: (results.documents || []).filter(d => d.type === 'link').length,
-    folder: (results.folders || []).length,
+    all: (visibleResults.folders || []).length + (visibleResults.documents || []).length,
+    pdf: (visibleResults.documents || []).filter(d => d.type === 'pdf').length,
+    image: (visibleResults.documents || []).filter(d => d.type === 'image').length,
+    video: (visibleResults.documents || []).filter(d => d.type === 'video').length,
+    link: (visibleResults.documents || []).filter(d => d.type === 'link').length,
+    folder: (visibleResults.folders || []).length,
   };
 
   const filters: { id: FilterType; label: string; count: number }[] = [
@@ -176,12 +168,12 @@ export const MobileSearchModal: React.FC<MobileSearchModalProps> = ({
   ];
 
   // Filter results by active badge
-  const filteredFolders = (activeFilter === 'all' || activeFilter === 'folder') ? (results.folders || []) : [];
+  const filteredFolders = (activeFilter === 'all' || activeFilter === 'folder') ? (visibleResults.folders || []) : [];
   const filteredDocs = activeFilter === 'folder' 
     ? [] 
     : (activeFilter === 'all' 
-        ? (results.documents || []) 
-        : (results.documents || []).filter(d => d.type === activeFilter));
+        ? (visibleResults.documents || [])
+        : (visibleResults.documents || []).filter(d => d.type === activeFilter));
 
   const totalCount = filteredFolders.length + filteredDocs.length;
 
@@ -289,16 +281,20 @@ export const MobileSearchModal: React.FC<MobileSearchModalProps> = ({
           }
         }}
       >
-        {(isLoadingVault && !results.folders.length && !results.documents.length) ? (
+        {(!trimmedQuery && isLoadingVault && !visibleResults.folders.length && !visibleResults.documents.length) ? (
           <div className="mobile-search-loading">
             <div className="mobile-search-spinner" />
             <span>Loading vault items...</span>
           </div>
-        ) : isSearching ? (
+        ) : trimmedQuery && isSearching ? (
           <div className="mobile-search-loading">
             <div className="mobile-search-spinner" />
             <span>Searching vault...</span>
           </div>
+        ) : (trimmedQuery ? searchError : vaultError) ? (
+          <p className="mobile-search-empty-state" role="alert">
+            {trimmedQuery ? 'Could not search the vault. Try again.' : 'Could not load vault items.'}
+          </p>
         ) : totalCount === 0 ? (
           <div className="mobile-search-empty-state">
             <div className="mobile-search-icon-bubble">

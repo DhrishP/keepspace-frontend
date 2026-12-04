@@ -87,6 +87,7 @@ export default function App() {
 
   // Search query
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const searchQueryRef = useRef('');
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Data loading states
@@ -295,6 +296,30 @@ export default function App() {
     options?: { silent?: boolean }
   ) => {
     const fetchId = ++activeFetchIdRef.current;
+    const query = searchQueryRef.current.trim();
+    if (query) {
+      setIsLoading(true);
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/search?q=${encodeURIComponent(query)}`);
+        if (!res.ok) throw new Error(`Search failed (${res.status})`);
+        const data = await res.json();
+        if (fetchId !== activeFetchIdRef.current) return;
+        setFolders(data.folders || []);
+        setDocuments(data.documents || []);
+      } catch (error) {
+        if (fetchId !== activeFetchIdRef.current) return;
+        setFolders([]);
+        setDocuments([]);
+        addToast("Could not search the vault. Try again.", "error");
+      } finally {
+        if (fetchId === activeFetchIdRef.current) {
+          setIsRefreshing(false);
+          setIsLoading(false);
+        }
+      }
+      return;
+    }
+
     
     let effectiveFolderId: string | null = currentFolderIdRef.current;
     let effectiveTab: string = currentTabRef.current;
@@ -490,6 +515,8 @@ export default function App() {
     }
     searchInputRef.current?.blur();
     setMobileSearchOpen(false);
+    searchQueryRef.current = '';
+    setSearchQuery('');
     const targetHash = folderId ? `#folder=${folderId}` : '#';
     const currentUrl = new URL(window.location.href);
     currentUrl.searchParams.delete('file');
@@ -504,19 +531,7 @@ export default function App() {
     setCurrentFolderId(folderId);
     setCurrentTab('all');
 
-    // Instant paint if in memory
-    const cacheKey = folderId ? `folder_${folderId}` : `tab_all`;
-    const memCache = inMemoryVaultCache.get(cacheKey);
-    if (memCache) {
-      setFolderName(memCache.folder ? memCache.folder.name : null);
-      setBreadcrumbs(memCache.breadcrumbs || []);
-      setFolders(memCache.subfolders || []);
-      setDocuments(memCache.documents || []);
-      setIsLoading(false);
-      fetchData(folderId, 'all', { silent: true });
-    } else {
-      fetchData(folderId, 'all');
-    }
+    fetchData(folderId, 'all');
   }, [fetchData]);
 
   const handleSelectTab = useCallback((tab: string) => {
@@ -525,6 +540,8 @@ export default function App() {
     }
     searchInputRef.current?.blur();
     setMobileSearchOpen(false);
+    searchQueryRef.current = '';
+    setSearchQuery('');
     const targetHash = tab !== 'all' ? `#tab=${tab}` : '#';
     const currentUrl = new URL(window.location.href);
     currentUrl.searchParams.delete('file');
@@ -535,19 +552,7 @@ export default function App() {
     setCurrentFolderId(null);
     setCurrentTab(tab);
 
-    // Instant paint if in memory
-    const cacheKey = `tab_${tab}`;
-    const memCache = inMemoryVaultCache.get(cacheKey);
-    if (memCache) {
-      setFolderName(null);
-      setBreadcrumbs([]);
-      setFolders(memCache.subfolders || []);
-      setDocuments(memCache.documents || []);
-      setIsLoading(false);
-      fetchData(null, tab, { silent: true });
-    } else {
-      fetchData(null, tab);
-    }
+    fetchData(null, tab);
   }, [fetchData]);
 
   // Copy Image to clipboard handler
@@ -666,48 +671,15 @@ export default function App() {
       setRenameModal(null);
       setSidebarOpen(false);
 
-      if (folderParam) {
+      if (folderParam || tabParam || (!isSearch && !isShare)) {
+        const tab = folderParam ? 'all' : tabParam || 'all';
+        if (folderParam !== currentFolderIdRef.current || tab !== currentTabRef.current) {
+          searchQueryRef.current = '';
+          setSearchQuery('');
+        }
         setCurrentFolderId(folderParam);
-        setCurrentTab('all');
-        const memCache = inMemoryVaultCache.get(`folder_${folderParam}`);
-        if (memCache) {
-          setFolderName(memCache.folder ? memCache.folder.name : null);
-          setBreadcrumbs(memCache.breadcrumbs || []);
-          setFolders(memCache.subfolders || []);
-          setDocuments(memCache.documents || []);
-          setIsLoading(false);
-          fetchData(folderParam, 'all', { silent: true });
-        } else {
-          fetchData(folderParam, 'all');
-        }
-      } else if (tabParam) {
-        setCurrentFolderId(null);
-        setCurrentTab(tabParam);
-        const memCache = inMemoryVaultCache.get(`tab_${tabParam}`);
-        if (memCache) {
-          setFolderName(null);
-          setBreadcrumbs([]);
-          setFolders(memCache.subfolders || []);
-          setDocuments(memCache.documents || []);
-          setIsLoading(false);
-          fetchData(null, tabParam, { silent: true });
-        } else {
-          fetchData(null, tabParam);
-        }
-      } else if (!isSearch && !isShare) {
-        setCurrentFolderId(null);
-        setCurrentTab('all');
-        const memCache = inMemoryVaultCache.get(`tab_all`);
-        if (memCache) {
-          setFolderName(null);
-          setBreadcrumbs([]);
-          setFolders(memCache.subfolders || []);
-          setDocuments(memCache.documents || []);
-          setIsLoading(false);
-          fetchData(null, 'all', { silent: true });
-        } else {
-          fetchData(null, 'all');
-        }
+        setCurrentTab(tab);
+        fetchData(folderParam, tab);
       }
     };
 
@@ -740,23 +712,10 @@ export default function App() {
   };
 
   // Global Search Fetch
-  const handleSearch = async (query: string) => {
+  const handleSearch = (query: string) => {
+    searchQueryRef.current = query;
     setSearchQuery(query);
-    if (!query.trim()) {
-      fetchData(currentFolderId, currentTab);
-      return;
-    }
-    
-    try {
-      const res = await fetch(`${API_BASE_URL}/api/search?q=${encodeURIComponent(query)}`);
-      if (res.ok) {
-        const data = await res.json();
-        setFolders(data.folders || []);
-        setDocuments(data.documents || []);
-      }
-    } catch (e) {
-      console.error(e);
-    }
+    void fetchData(currentFolderId, currentTab);
   };
 
   // Fetch only top-level root folders for sidebar list
@@ -832,6 +791,7 @@ export default function App() {
         fetchData({ silent: true });
         fetchStats();
         fetchSidebarFolders();
+        return true;
       } else {
         const err = await res.json();
         addToast(err.error || "Failed to create folder", "error");
@@ -839,6 +799,7 @@ export default function App() {
     } catch (e) {
       addToast("Network error creating folder", "error");
     }
+    return false;
   };
 
   // Save external web link handler
@@ -855,6 +816,7 @@ export default function App() {
         updateLastUploadFolder(targetParent);
         fetchData({ silent: true });
         fetchStats();
+        return true;
       } else {
         const err = await res.json();
         addToast(err.error || "Failed to save link", "error");
@@ -862,30 +824,27 @@ export default function App() {
     } catch (e) {
       addToast("Network error saving link", "error");
     }
+    return false;
   };
 
   // Upload local files handler
-  const handleUploadFiles = async (files: FileList | File[], parentId?: string | null) => {
+  const uploadFiles = async (files: FileList | File[], parentId?: string | null) => {
     let successCount = 0;
-    let failCount = 0;
+    const failedFiles: File[] = [];
     
     const targetParentId = parentId !== undefined ? parentId : currentFolderId;
 
-    for (let i = 0; i < files.length; i++) {
-      let file = files[i];
-      
-      // High-fidelity client compression for large photos (>2MB), preserving detail
-      if (file.type && file.type.startsWith('image/') && file.size > 2 * 1024 * 1024) {
-        file = await compressImageIfNeeded(file);
-      }
-
-      const formData = new FormData();
-      formData.append('file', file);
-      if (targetParentId) {
-        formData.append('parent_id', targetParentId);
-      }
-
+    for (const originalFile of Array.from(files)) {
       try {
+        let file = originalFile;
+      
+        if (file.type.startsWith('image/') && file.size > 2 * 1024 * 1024) {
+          file = await compressImageIfNeeded(file);
+        }
+        const formData = new FormData();
+        formData.append('file', file);
+        if (targetParentId) formData.append('parent_id', targetParentId);
+
         const res = await fetch(`${API_BASE_URL}/api/documents`, {
           method: 'POST',
           body: formData,
@@ -893,10 +852,10 @@ export default function App() {
         if (res.ok) {
           successCount++;
         } else {
-          failCount++;
+          failedFiles.push(originalFile);
         }
       } catch (e) {
-        failCount++;
+        failedFiles.push(originalFile);
       }
     }
 
@@ -905,13 +864,18 @@ export default function App() {
       addToast(`Successfully uploaded ${successCount} file(s)`);
       updateLastUploadFolder(targetParentId);
     }
-    if (failCount > 0) {
+    if (failedFiles.length > 0) {
       hapticWarning();
-      addToast(`Failed to upload ${failCount} file(s)`, 'error');
+      addToast(`Failed to upload ${failedFiles.length} file(s)`, 'error');
     }
 
     fetchData({ silent: true });
     fetchStats();
+    return failedFiles;
+  };
+
+  const handleUploadFiles = async (files: FileList | File[], parentId?: string | null) => {
+    await uploadFiles(files, parentId);
   };
 
   // Process incoming shared payload from Web Share Target API (IndexedDB primary + CacheStorage fallback)
@@ -1325,22 +1289,18 @@ export default function App() {
   // Toggle favorite status
   const handleToggleFavorite = async (id: string, currentFav: number) => {
     const nextFav = currentFav === 1 ? 0 : 1;
-    // Optimistic UI update
-    setDocuments(prev => prev.map(doc => doc.id === id ? { ...doc, favorite: nextFav } : doc));
-    hapticLight();
     try {
       const res = await fetch(`${API_BASE_URL}/api/documents/${id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ favorite: nextFav })
       });
-      if (res.ok) {
-        addToast(nextFav === 1 ? "Added to favorites" : "Removed from favorites");
-        fetchData({ silent: true });
-      }
-    } catch (e) {
-      console.error(e);
+      if (!res.ok) throw new Error(`Favorite update failed (${res.status})`);
+      hapticLight();
+      addToast(nextFav === 1 ? "Added to favorites" : "Removed from favorites");
       fetchData({ silent: true });
+    } catch {
+      addToast("Could not update favorites. Try again.", "error");
     }
   };
 
@@ -1410,7 +1370,7 @@ export default function App() {
         currentName: '',
         onSave: async (name: string) => {
           if (name && name.trim()) {
-            await handleCreateFolder(name.trim(), parentId);
+            if (!await handleCreateFolder(name.trim(), parentId)) return;
           }
           setRenameModal(null);
         }
@@ -1698,7 +1658,7 @@ export default function App() {
           onClose={() => setActiveUploadTab(null)}
           onCreateFolder={handleCreateFolder}
           onSaveLink={handleSaveLink}
-          onUploadFiles={handleUploadFiles}
+          onUploadFiles={uploadFiles}
           currentFolderId={currentFolderId || lastUploadFolderId || null}
         />
       )}
@@ -1735,13 +1695,12 @@ export default function App() {
           initialFolderId={currentFolderId}
           onClose={() => setIncomingShare(null)}
           onConfirmUpload={async (files, targetFolderId) => {
-            await handleUploadFiles(files, targetFolderId);
-            setIncomingShare(null);
+            const failedFiles = await uploadFiles(files, targetFolderId);
+            if (failedFiles.length === 0) return true;
+            setIncomingShare(prev => prev && { ...prev, files: failedFiles });
+            return false;
           }}
-          onConfirmSaveLink={async (url, desc, targetFolderId) => {
-            await handleSaveLink(url, desc, targetFolderId);
-            setIncomingShare(null);
-          }}
+          onConfirmSaveLink={handleSaveLink}
         />
       )}
 

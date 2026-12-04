@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { Folder, ChevronRight, Loader2, FolderTree } from 'lucide-react';
 import { API_BASE_URL } from '../config';
@@ -11,7 +11,7 @@ interface SubfolderItem {
   created_at?: string;
 }
 
-export const subfolderCache = new Map<string, SubfolderItem[]>();
+const subfolderCache = new Map<string, SubfolderItem[]>();
 
 interface FolderHoverCardProps {
   folderId: string;
@@ -38,42 +38,35 @@ export const FolderHoverCard: React.FC<FolderHoverCardProps> = ({
     return subfolderCache.get(folderId) || null;
   });
   const [isLoading, setIsLoading] = useState<boolean>(false);
-  const activeFetchRef = useRef<string | null>(null);
+  const [loadError, setLoadError] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
 
-    if (subfolderCache.has(folderId)) {
-      setSubfolders(subfolderCache.get(folderId)!);
-      return;
-    }
+    const cached = subfolderCache.get(folderId);
+    const controller = new AbortController();
+    setSubfolders(cached || null);
+    setIsLoading(!cached);
+    setLoadError(false);
 
-    setIsLoading(true);
-    activeFetchRef.current = folderId;
-
-    fetch(`${API_BASE_URL}/api/folders/${folderId}/subfolders`)
-      .then((res) => {
+    fetch(`${API_BASE_URL}/api/folders/${folderId}/subfolders`, { signal: controller.signal })
+      .then(res => {
         if (!res.ok) throw new Error('Subfolders fetch failed');
         return res.json();
       })
-      .then((data: SubfolderItem[]) => {
-        const list = Array.isArray(data) ? data : [];
+      .then((list: SubfolderItem[]) => {
+        if (controller.signal.aborted) return;
         subfolderCache.set(folderId, list);
-        if (activeFetchRef.current === folderId) {
-          setSubfolders(list);
-        }
+        setSubfolders(list);
       })
-      .catch((err) => {
-        console.warn('Could not fetch subfolders for folder hover:', err);
-        if (activeFetchRef.current === folderId) {
-          setSubfolders([]);
-        }
+      .catch(() => {
+        if (!controller.signal.aborted && !cached) setLoadError(true);
       })
       .finally(() => {
-        if (activeFetchRef.current === folderId) {
-          setIsLoading(false);
-        }
+        if (!controller.signal.aborted) setIsLoading(false);
       });
+
+    return () => controller.abort();
   }, [isOpen, folderId]);
 
   if (!isOpen) return null;
@@ -136,6 +129,8 @@ export const FolderHoverCard: React.FC<FolderHoverCardProps> = ({
             <Loader2 size={14} className="spin-icon" />
             <span>Checking subfolders...</span>
           </div>
+        ) : loadError ? (
+          <div className="folder-hover-empty">Could not load subfolders</div>
         ) : !subfolders || subfolders.length === 0 ? (
           <div className="folder-hover-empty">
             <span>No subfolders inside</span>

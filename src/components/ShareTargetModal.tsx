@@ -9,8 +9,8 @@ interface ShareTargetModalProps {
   sharedFiles: File[];
   sharedLink?: { url: string; title?: string } | null;
   onClose: () => void;
-  onConfirmUpload: (files: File[], targetFolderId: string | null) => Promise<void>;
-  onConfirmSaveLink: (url: string, description: string, targetFolderId: string | null) => Promise<void>;
+  onConfirmUpload: (files: File[], targetFolderId: string | null) => Promise<boolean>;
+  onConfirmSaveLink: (url: string, description: string, targetFolderId: string | null) => Promise<boolean>;
   initialFolderId: string | null;
 }
 
@@ -33,10 +33,6 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
   // Fetch available vault folders
   useEffect(() => {
     if (!isOpen) return;
-    if (document.activeElement instanceof HTMLElement) {
-      document.activeElement.blur();
-    }
-
     setFileNames(sharedFiles.map(f => f.name));
     setSharedLinkTitle(sharedLink?.title || '');
 
@@ -88,9 +84,9 @@ export const ShareTargetModal: React.FC<ShareTargetModalProps> = ({
           }
         });
 
-        await onConfirmUpload(filesToUpload, selectedFolderId || null);
+        if (!await onConfirmUpload(filesToUpload, selectedFolderId || null)) return;
       } else if (sharedLink?.url) {
-        await onConfirmSaveLink(sharedLink.url, sharedLinkTitle || sharedLink.title || '', selectedFolderId || null);
+        if (!await onConfirmSaveLink(sharedLink.url, sharedLinkTitle || sharedLink.title || '', selectedFolderId || null)) return;
       }
       hapticSuccess();
       onClose();

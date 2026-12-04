@@ -28,8 +28,7 @@ import {
   CheckCircle2,
   AlertTriangle
 } from 'lucide-react';
-import { marked } from 'marked';
-import DOMPurify from 'dompurify';
+import { renderMarkdown } from '../utils/markdown';
 import { renderAsync } from 'docx-preview';
 import { read, utils } from 'xlsx';
 import { API_BASE_URL } from '../config';
@@ -118,10 +117,7 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
   const isDocx = cat === 'word' && (/\.docx$/i.test(doc.name || '') || (doc.mime_type && doc.mime_type.includes('wordprocessingml')));
   const isSpreadsheet = cat === 'excel';
   const isMarkdown = cat === 'markdown';
-  const renderedMarkdown = useMemo(() => isMarkdown ? DOMPurify.sanitize(
-    marked.parse(editedContent, { gfm: true, breaks: true, async: false }),
-    { USE_PROFILES: { html: true }, FORBID_TAGS: ['style'], FORBID_ATTR: ['style'] }
-  ) : '', [isMarkdown, editedContent]);
+  const renderedMarkdown = useMemo(() => isMarkdown ? renderMarkdown(editedContent) : '', [isMarkdown, editedContent]);
   const isTextOrCode = (cat === 'code' || cat === 'markdown' || (
     !isSpreadsheet && (
       (doc.mime_type && doc.mime_type.startsWith('text/')) || 

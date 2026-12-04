@@ -19,7 +19,7 @@ import {
   Clipboard,
   Eye
 } from 'lucide-react';
-import { marked } from 'marked';
+import { renderMarkdown } from '../utils/markdown';
 import { API_BASE_URL } from '../config';
 import { FolderWaveSelector } from './FolderWaveSelector';
 import { renderFileIcon, getFileIconClass } from '../utils/fileType';
@@ -28,9 +28,9 @@ import { hapticLight, hapticSuccess } from '../utils/haptics';
 interface UploadModalProps {
   initialTab: 'file' | 'folder' | 'link' | 'note';
   onClose: () => void;
-  onCreateFolder: (name: string, parentId?: string | null) => Promise<void>;
-  onSaveLink: (url: string, description: string, parentId?: string | null) => Promise<void>;
-  onUploadFiles: (files: FileList | File[], parentId?: string | null) => Promise<void>;
+  onCreateFolder: (name: string, parentId?: string | null) => Promise<boolean>;
+  onSaveLink: (url: string, description: string, parentId?: string | null) => Promise<boolean>;
+  onUploadFiles: (files: FileList | File[], parentId?: string | null) => Promise<File[]>;
   currentFolderId: string | null;
 }
 
@@ -107,10 +107,10 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           return file;
         }
       });
-      await onUploadFiles(filesToUpload, selectedFolderId || null);
-      setStagedFiles([]);
-      setStagedNames([]);
-      onClose();
+      const failedFiles = await onUploadFiles(filesToUpload, selectedFolderId || null);
+      setStagedFiles(failedFiles);
+      setStagedNames(failedFiles.map(file => file.name));
+      if (failedFiles.length === 0) onClose();
     } catch (e) {
       console.error(e);
     } finally {
@@ -135,7 +135,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     if (!folderName.trim()) return;
     setIsSubmitting(true);
     try {
-      await onCreateFolder(folderName, selectedFolderId || null);
+      if (!await onCreateFolder(folderName, selectedFolderId || null)) return;
       setFolderName('');
       onClose();
     } catch (e) {
@@ -151,7 +151,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     if (!linkUrl.trim()) return;
     setIsSubmitting(true);
     try {
-      await onSaveLink(linkUrl, linkDesc, selectedFolderId || null);
+      if (!await onSaveLink(linkUrl, linkDesc, selectedFolderId || null)) return;
       setLinkUrl('');
       setLinkDesc('');
       onClose();
@@ -202,7 +202,8 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       const finalName = rawTitle.toLowerCase().endsWith('.md') ? rawTitle : `${rawTitle}.md`;
       const blob = new Blob([noteContent], { type: 'text/markdown;charset=utf-8' });
       const file = new (window as any).File([blob], finalName, { type: 'text/markdown' });
-      await onUploadFiles([file], selectedFolderId || null);
+      const failedFiles = await onUploadFiles([file], selectedFolderId || null);
+      if (failedFiles.length > 0) return;
       setNoteTitle('');
       setNoteContent('');
       onClose();
@@ -598,7 +599,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               <div 
                 className="markdown-rendered-view note-preview-box"
                 dangerouslySetInnerHTML={{ 
-                  __html: marked.parse(noteContent || '*No content written yet. Switch to Write to start typing or paste text.*', { gfm: true, breaks: true }) as string 
+                  __html: renderMarkdown(noteContent || '*No content written yet. Switch to Write to start typing or paste text.*')
                 }}
               />
             )}
