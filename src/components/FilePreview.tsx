@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { lazy, Suspense, useState, useEffect, useRef } from 'react';
 import { 
   X, 
   ExternalLink, 
@@ -14,21 +14,12 @@ import {
   Music,
   FileText,
   FileSpreadsheet,
-  Code,
   Search,
   Folder,
   ChevronRight,
-  Columns,
-  Bold,
-  Italic,
-  Heading,
-  List,
-  CheckSquare,
-  Quote,
   CheckCircle2,
   AlertTriangle
 } from 'lucide-react';
-import { renderMarkdown } from '../utils/markdown';
 import { renderAsync } from 'docx-preview';
 import { read, utils } from 'xlsx';
 import { API_BASE_URL } from '../config';
@@ -46,6 +37,11 @@ interface FilePreviewProps {
   onAddToast?: (text: string, type?: 'success' | 'error') => void;
   onEditsSaved: (id: string, edits: DocumentEdits) => void;
 }
+
+const TextFileEditor = lazy(() => import('./TextFileEditor').catch(error => {
+  console.error('Could not load the text editor:', error);
+  return { default: () => <p role="alert">Could not load the editor. Reload the app to try again.</p> };
+}));
 
 const folderPathCache = new Map<string, { id: string; name: string }[]>();
 
@@ -76,10 +72,7 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
 
   // Text & Markdown States
   const [textLoadStatus, setTextLoadStatus] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [isTextCopied, setIsTextCopied] = useState(false);
-  const [editedContent, setEditedContent] = useState('');
-  const [mdViewMode, setMdViewMode] = useState<'split' | 'rendered'>('split');
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [initialText, setInitialText] = useState('');
 
   // Image Copy States
   const [isImageCopied, setIsImageCopied] = useState(false);
@@ -117,7 +110,6 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
   const isDocx = cat === 'word' && (/\.docx$/i.test(doc.name || '') || (doc.mime_type && doc.mime_type.includes('wordprocessingml')));
   const isSpreadsheet = cat === 'excel';
   const isMarkdown = cat === 'markdown';
-  const renderedMarkdown = useMemo(() => isMarkdown ? renderMarkdown(editedContent) : '', [isMarkdown, editedContent]);
   const isTextOrCode = (cat === 'code' || cat === 'markdown' || (
     !isSpreadsheet && (
       (doc.mime_type && doc.mime_type.startsWith('text/')) || 
@@ -191,7 +183,7 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
       })
       .then(text => {
         if (controller.signal.aborted) return;
-        setEditedContent(text);
+        setInitialText(text);
         setTextLoadStatus('ready');
       })
       .catch(error => {
@@ -202,28 +194,7 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
     return () => controller.abort();
   }, [doc.id, isTextOrCode]);
 
-  const handleContentChange = (content: string) => {
-    setEditedContent(content);
-    queue({ content });
-  };
-
   const handleTextareaBlur = () => { void flush(); };
-
-  const insertMarkdown = (prefix: string, suffix: string = '') => {
-    const textarea = textareaRef.current;
-    if (!textarea) return;
-    const start = textarea.selectionStart;
-    const end = textarea.selectionEnd;
-    const text = editedContent;
-    const selectedText = text.substring(start, end);
-    const replacement = prefix + selectedText + suffix;
-    const newContent = text.substring(0, start) + replacement + text.substring(end);
-    handleContentChange(newContent);
-    setTimeout(() => {
-      textarea.focus();
-      textarea.setSelectionRange(start + prefix.length, end + prefix.length);
-    }, 0);
-  };
 
   // Copy Image to Clipboard
   const handleCopyImageClick = async () => {
@@ -583,150 +554,35 @@ export const FilePreview: React.FC<FilePreviewProps> = ({
       }
       if (textLoadStatus === 'loading') {
         return (
-          <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: '260px', color: 'var(--text-muted)' }}>
-            <Loader2 size={22} className="spin-icon" style={{ marginRight: '10px' }} />
+          <div className="text-preview-loading" role="status">
+            <Loader2 size={22} className="spin-icon" />
             <span>Decrypting & loading note...</span>
           </div>
         );
       }
 
       return (
-        <div className="preview-text-container">
-          {/* Editor Header Bar */}
-          <div className="preview-toolbar preview-editor-toolbar">
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-              {isMarkdown ? (
-                <div className="preview-view-toggle">
-                  <button 
-                    type="button"
-                    className={`preview-toggle-btn ${mdViewMode === 'split' ? 'active' : ''}`}
-                    onClick={() => {
-                      hapticLight();
-                      setMdViewMode('split');
-                    }}
-                    title="Side-by-side Editor & Live Preview"
-                  >
-                    <Columns size={13} />
-                    <span>Split View</span>
-                  </button>
-                  <button 
-                    type="button"
-                    className={`preview-toggle-btn ${mdViewMode === 'rendered' ? 'active' : ''}`}
-                    onClick={() => {
-                      hapticLight();
-                      setMdViewMode('rendered');
-                    }}
-                    title="Rendered Markdown Preview"
-                  >
-                    <Eye size={13} />
-                    <span>Preview</span>
-                  </button>
-                </div>
-              ) : (
-                <span className="docx-badge" style={{ background: 'rgba(168, 85, 247, 0.15)', color: '#a855f7' }}>
-                  {doc.name.split('.').pop()?.toUpperCase() || 'TEXT'} (Editable)
-                </span>
-              )}
-            </div>
-
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-              <button 
-                type="button" 
-                className="preview-toolbar-btn"
-                onClick={() => {
-                  if (editedContent) {
-                    navigator.clipboard.writeText(editedContent);
-                    setIsTextCopied(true);
-                    setTimeout(() => setIsTextCopied(false), 2000);
-                  }
-                }}
-                title="Copy note content"
-              >
-                {isTextCopied ? <Check size={14} style={{ color: 'var(--success)' }} /> : <Copy size={14} />}
-                <span>{isTextCopied ? 'Copied' : 'Copy'}</span>
-              </button>
-              <button 
-                type="button" 
-                className="preview-toolbar-btn" 
-                onClick={handleDownloadClick}
-                disabled={isDownloading}
-                title="Download file"
-              >
+        <Suspense fallback={
+          <div className="text-preview-loading" role="status">
+            <Loader2 size={22} className="spin-icon" />
+            Loading editor…
+          </div>
+        }>
+          <TextFileEditor
+            initialContent={initialText}
+            filename={doc.name}
+            markdown={isMarkdown}
+            onChange={content => queue({ content })}
+            onBlur={handleTextareaBlur}
+            downloadButton={
+              <button type="button" className="preview-toolbar-btn" onClick={handleDownloadClick}
+                disabled={isDownloading} title="Download file">
                 {isDownloading ? <Loader2 size={14} className="spin-icon" /> : <Download size={14} />}
                 <span>{isDownloading ? 'Downloading...' : 'Download'}</span>
               </button>
-            </div>
-          </div>
-
-          {/* Quick Markdown Formatting Toolbar (Shown in split mode) */}
-          {isMarkdown && mdViewMode === 'split' && (
-            <div className="editor-quick-toolbar">
-              <button type="button" className="toolbar-icon-btn" onClick={() => insertMarkdown('**', '**')} title="Bold (**text**)">
-                <Bold size={13} />
-              </button>
-              <button type="button" className="toolbar-icon-btn" onClick={() => insertMarkdown('*', '*')} title="Italic (*text*)">
-                <Italic size={13} />
-              </button>
-              <button type="button" className="toolbar-icon-btn" onClick={() => insertMarkdown('### ')} title="Heading (### Title)">
-                <Heading size={13} />
-              </button>
-              <div className="toolbar-sep" />
-              <button type="button" className="toolbar-icon-btn" onClick={() => insertMarkdown('- ')} title="Bullet List (- item)">
-                <List size={13} />
-              </button>
-              <button type="button" className="toolbar-icon-btn" onClick={() => insertMarkdown('- [ ] ')} title="Task Checkbox (- [ ] todo)">
-                <CheckSquare size={13} />
-              </button>
-              <button type="button" className="toolbar-icon-btn" onClick={() => insertMarkdown('```\n', '\n```')} title="Code Block (```)">
-                <Code size={13} />
-              </button>
-              <button type="button" className="toolbar-icon-btn" onClick={() => insertMarkdown('> ')} title="Blockquote (> quote)">
-                <Quote size={13} />
-              </button>
-            </div>
-          )}
-
-          {/* Editor Content Area */}
-          <div className="editor-content-area">
-            {isMarkdown && mdViewMode === 'rendered' ? (
-              <div 
-                className="markdown-rendered-view"
-                dangerouslySetInnerHTML={{ __html: renderedMarkdown }}
-              />
-            ) : isMarkdown && mdViewMode === 'split' ? (
-              <div className="markdown-split-container">
-                <div className="markdown-split-pane pane-editor">
-                  <textarea
-                    ref={textareaRef}
-                    className="live-editor-textarea"
-                    value={editedContent}
-                    onChange={(e) => handleContentChange(e.target.value)}
-                    onBlur={handleTextareaBlur}
-                    placeholder="Type markdown note here (autosaves live)..."
-                    spellCheck="false"
-                  />
-                </div>
-                <div className="markdown-split-divider" />
-                <div className="markdown-split-pane pane-preview">
-                  <div 
-                    className="markdown-rendered-view"
-                    dangerouslySetInnerHTML={{ __html: renderedMarkdown }}
-                  />
-                </div>
-              </div>
-            ) : (
-              <textarea
-                ref={textareaRef}
-                className="live-editor-textarea full-pane-textarea"
-                value={editedContent}
-                onChange={(e) => handleContentChange(e.target.value)}
-                onBlur={handleTextareaBlur}
-                placeholder={isMarkdown ? "Type markdown note here (autosaves live)..." : "Edit text file content here (autosaves live)..."}
-                spellCheck="false"
-              />
-            )}
-          </div>
-        </div>
+            }
+          />
+        </Suspense>
       );
     }
 

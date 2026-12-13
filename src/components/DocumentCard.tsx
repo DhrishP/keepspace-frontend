@@ -22,6 +22,7 @@ import {
 import { hapticSelection, hapticSuccess } from '../utils/haptics';
 import { renderFileIcon, getFileIconClass, getFileCategory } from '../utils/fileType';
 import { FolderHoverCard } from './FolderHoverCard';
+import { renderMarkdown } from '../utils/markdown';
 
 interface DocumentCardProps {
   item: any; // document or folder
@@ -38,6 +39,20 @@ interface DocumentCardProps {
   onCopyImage?: (item: any) => void;
   onPrefetchFolder?: (folderId: string) => void;
 }
+
+const CardMarkdownExcerpt = React.memo(function CardMarkdownExcerpt({ source }: { source: string }) {
+  const html = renderMarkdown(source.slice(0, 8192).trim(), {
+    ALLOWED_TAGS: [
+      'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'strong', 'em', 'b', 'i', 'del',
+      'ul', 'ol', 'li', 'blockquote', 'code', 'pre', 'hr', 'a', 'table', 'thead', 'tbody', 'tr', 'th', 'td',
+    ],
+    ALLOWED_ATTR: [],
+    ALLOW_ARIA_ATTR: false,
+    ALLOW_DATA_ATTR: false,
+  });
+
+  return <div className="card-text-preview card-markdown-preview" dangerouslySetInnerHTML={{ __html: html }} />;
+});
 
 export const DocumentCard: React.FC<DocumentCardProps> = ({
   item,
@@ -328,14 +343,14 @@ export const DocumentCard: React.FC<DocumentCardProps> = ({
     return getFileIconClass(item.name, item.mime_type, isFolder ? 'folder' : item.type);
   };
 
+  const fileCategory = getFileCategory(item.name, item.mime_type, item.type);
   const isTextOrMd = 
     item.type !== 'image' && 
     item.type !== 'video' && 
     item.type !== 'link' && 
     item.type !== 'pdf' && 
     (
-      item.name?.toLowerCase().endsWith('.md') ||
-      item.name?.toLowerCase().endsWith('.markdown') ||
+      fileCategory === 'markdown' ||
       item.name?.toLowerCase().endsWith('.txt') ||
       item.name?.toLowerCase().endsWith('.json') ||
       item.name?.toLowerCase().endsWith('.csv') ||
@@ -493,14 +508,18 @@ export const DocumentCard: React.FC<DocumentCardProps> = ({
 
         {isTextOrMd && (
           <div className="card-preview card-preview-text">
-            <div className="card-text-preview">
-              {item.extracted_text ? item.extracted_text.trim() : (item.description ? item.description.trim() : 'Empty note')}
-            </div>
+            {fileCategory === 'markdown' && item.extracted_text?.trim() ? (
+              <CardMarkdownExcerpt source={item.extracted_text} />
+            ) : (
+              <div className="card-text-preview">
+                {item.extracted_text ? item.extracted_text.trim() : (item.description ? item.description.trim() : 'Empty note')}
+              </div>
+            )}
           </div>
         )}
 
         <div className="card-meta" style={{ marginTop: '4px' }}>
-          <span>{getFileCategory(item.name, item.mime_type, item.type).toUpperCase()}</span>
+          <span>{fileCategory.toUpperCase()}</span>
           {item.size !== null && (
             <>
               <span className="card-meta-dot"></span>

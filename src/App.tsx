@@ -744,7 +744,9 @@ export default function App() {
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
       } else if (e.key === '/' && document.activeElement !== searchInputRef.current) {
-        const isInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName || '');
+        const activeElement = document.activeElement;
+        const isInput = activeElement instanceof HTMLElement &&
+          (activeElement.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeElement.tagName));
         if (!isInput) {
           e.preventDefault();
           searchInputRef.current?.focus();
